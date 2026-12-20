@@ -124,11 +124,15 @@ step() {
 }
 
 # upsert_ruleset NAME   (ruleset JSON on stdin) - update if it exists, else create.
+# Names match whether they're written with a hyphen, en dash or em dash
+# ("main - review", "main – review"), so rulesets made by hand are updated
+# instead of duplicated. Updating one renames it to NAME.
 upsert_ruleset() {
   local name=$1 json id=""
   json=$(cat)
   if ! ((DRY)); then
-    id=$(gh api "repos/$REPO/rulesets" --jq ".[] | select(.name == \"$name\") | .id" 2>/dev/null | head -1)
+    id=$(gh api "repos/$REPO/rulesets" --jq "def dashes: gsub(\"[–—]\"; \"-\");
+      .[] | select((.name | dashes) == (\"$name\" | dashes)) | .id" 2>/dev/null | head -1)
   fi
   if [[ -n $id ]]; then
     api PUT "/rulesets/$id" --input - <<<"$json"
