@@ -24,8 +24,13 @@
 #   --no-check        Don't require a status check
 #   --no-codeql-gate  Don't block PRs on new CodeQL alerts
 #   --codeql-default  Use GitHub's CodeQL default setup instead of codeql.yml
-#   --no-wiki         Turn the repository wiki off (default: on)
 #                     (default setup doesn't fully cover Dependabot PRs)
+#   --no-wiki         Turn the repository wiki off (default: on)
+#   --approvals N     Approvals required before merging. Default: 0
+#                     (the 👍 workflow's approval counts as one)
+#   --no-plus-one     Don't let GitHub Actions approve pull requests.
+#                     The 👍 approve-on-plus-one workflow needs this
+#                     allowed, so by default it is.
 #   --team            Collaborator mode: 1 approval, code owner review,
 #                     approval of the most recent push
 #   --dry-run         Show what would be changed without changing anything
@@ -35,6 +40,7 @@
 #   ./apply-baseline.sh OWNER/REPO
 #   ./apply-baseline.sh OWNER/REPO --check build
 #   ./apply-baseline.sh OWNER/REPO --check build --dry-run
+#   ./apply-baseline.sh OWNER/REPO --approvals 1
 
 set -uo pipefail
 
@@ -54,6 +60,8 @@ WIKI=true
 CODEQL_MODE="advanced"
 CODEQL_WORKFLOW=".github/workflows/codeql.yml"
 TEAM=0
+APPROVALS_OPT=""
+PLUS_ONE=true
 DRY=0
 FAILED=()
 
@@ -68,6 +76,8 @@ while (($#)); do
     --no-wiki) WIKI=false; shift ;;
     --codeql-default) CODEQL_MODE="default"; shift ;;
     --team) TEAM=1; shift ;;
+    --approvals) [[ $# -ge 2 && $2 =~ ^[0-9]$ ]] || die "--approvals needs a number from 0 to 9"; APPROVALS_OPT="$2"; shift 2 ;;
+    --no-plus-one) PLUS_ONE=false; shift ;;
     --dry-run) DRY=1; shift ;;
     -h|--help) usage 0 ;;
     -*) echo "Unknown option: $1" >&2; usage 1 ;;
@@ -114,11 +124,15 @@ step() {
 }
 
 # upsert_ruleset NAME   (ruleset JSON on stdin) - update if it exists, else create.
+# Names match whether they're written with a hyphen, en dash or em dash
+# ("main - review", "main – review"), so rulesets made by hand are updated
+# instead of duplicated. Updating one renames it to NAME.
 upsert_ruleset() {
   local name=$1 json id=""
   json=$(cat)
   if ! ((DRY)); then
-    id=$(gh api "repos/$REPO/rulesets" --jq ".[] | select(.name == \"$name\") | .id" 2>/dev/null | head -1)
+    id=$(gh api "repos/$REPO/rulesets" --jq "def dashes: gsub(\"[–—]\"; \"-\");
+      .[] | select((.name | dashes) == (\"$name\" | dashes)) | .id" 2>/dev/null | head -1)
   fi
   if [[ -n $id ]]; then
     api PUT "/rulesets/$id" --input - <<<"$json"
@@ -178,9 +192,14 @@ EOF
 step "Allowed actions list" api PUT "/actions/permissions/selected-actions" --input - <<'EOF'
 { "github_owned_allowed": true, "verified_allowed": true, "patterns_allowed": [] }
 EOF
-step "Workflow token read-only, can't approve PRs" \
-  api PUT "/actions/permissions/workflow" --input - <<'EOF'
-{ "default_workflow_permissions": "read", "can_approve_pull_request_reviews": false }
+if [[ $PLUS_ONE == true ]]; then
+  TOKEN_DESC="Workflow token read-only, can approve PRs (for the 👍 workflow)"
+else
+  TOKEN_DESC="Workflow token read-only, can't approve PRs"
+fi
+step "$TOKEN_DESC" \
+  api PUT "/actions/permissions/workflow" --input - <<EOF
+{ "default_workflow_permissions": "read", "can_approve_pull_request_reviews": $PLUS_ONE }
 EOF
 if [[ $VISIBILITY != "private" ]]; then
   step "Require approval for fork PR workflows from all external contributors" \
@@ -249,6 +268,7 @@ step "$RULESET_INTEGRITY" upsert_ruleset "$RULESET_INTEGRITY" <<EOF
 EOF
 
 if ((TEAM)); then APPROVALS=1; TEAMFLAG=true; else APPROVALS=0; TEAMFLAG=false; fi
+[[ -n $APPROVALS_OPT ]] && APPROVALS=$APPROVALS_OPT
 
 REVIEW_RULES='
     { "type": "pull_request", "parameters": {
@@ -321,6 +341,12 @@ if ((${#FAILED[@]})); then
 fi
 echo "Done. All baseline settings applied to $REPO."
 [[ -n $CHECK ]] && echo "Required status check: '$CHECK' (a CI job with this name must run on pull requests)."
+echo "Required approvals: $APPROVALS"
+if [[ $PLUS_ONE == true ]]; then
+  echo "GitHub Actions can approve pull requests, for the 👍 approve-on-plus-one workflow."
+  echo "  Note: GitHub doesn't delete branches that the 👍 workflow's auto-merge merges"
+  echo "  (it skips that for merges by GitHub Actions). Delete them from the PR page."
+fi
 echo
 echo "Still manual (GitHub has no API for these):"
 echo "  In Settings → Advanced Security:"
