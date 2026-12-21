@@ -33,6 +33,14 @@
 #                     allowed, so by default it is.
 #   --team            Collaborator mode: 1 approval, code owner review,
 #                     approval of the most recent push
+#   --fork            For a fork that pulls changes from upstream: don't
+#                     require signed commits or linear history on the
+#                     default branch (upstream's commits aren't signed by
+#                     you), and allow merge commits as well as squash, so
+#                     an upstream sync can be merged as a merge commit
+#   --allow-action P  Also allow actions matching P (OWNER/REPO@*), for
+#                     actions that aren't GitHub-owned or from a verified
+#                     creator. Can be given more than once.
 #   --dry-run         Show what would be changed without changing anything
 #   -h, --help        Show this help
 #
@@ -41,6 +49,7 @@
 #   ./apply-baseline.sh OWNER/REPO --check build
 #   ./apply-baseline.sh OWNER/REPO --check build --dry-run
 #   ./apply-baseline.sh OWNER/REPO --approvals 1
+#   ./apply-baseline.sh OWNER/dynmap --fork --allow-action 'rojopolis/spellcheck-github-actions@*'
 
 set -uo pipefail
 
@@ -62,6 +71,8 @@ CODEQL_WORKFLOW=".github/workflows/codeql.yml"
 TEAM=0
 APPROVALS_OPT=""
 PLUS_ONE=true
+FORK=0
+ALLOW_ACTIONS=()
 DRY=0
 FAILED=()
 
@@ -78,6 +89,9 @@ while (($#)); do
     --team) TEAM=1; shift ;;
     --approvals) [[ $# -ge 2 && $2 =~ ^[0-9]$ ]] || die "--approvals needs a number from 0 to 9"; APPROVALS_OPT="$2"; shift 2 ;;
     --no-plus-one) PLUS_ONE=false; shift ;;
+    --fork) FORK=1; shift ;;
+    --allow-action) [[ $# -ge 2 && $2 =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+@[A-Za-z0-9_.*-]+$ ]] \
+        || die "--allow-action needs a pattern like OWNER/REPO@*"; ALLOW_ACTIONS+=("$2"); shift 2 ;;
     --dry-run) DRY=1; shift ;;
     -h|--help) usage 0 ;;
     -*) echo "Unknown option: $1" >&2; usage 1 ;;
@@ -161,6 +175,8 @@ fi
 
 # --- 1. General ------------------------------------------------------------
 
+if ((FORK)); then MERGE_COMMITS=true; MERGE_METHODS='["squash", "merge"]'; else MERGE_COMMITS=false; MERGE_METHODS='["squash"]'; fi
+
 echo
 echo "General"
 step "Features and pull request settings" api PATCH "" --input - <<EOF
@@ -169,7 +185,7 @@ step "Features and pull request settings" api PATCH "" --input - <<EOF
   "has_wiki": $WIKI,
   "has_projects": false,
   "has_discussions": false,
-  "allow_merge_commit": false,
+  "allow_merge_commit": $MERGE_COMMITS,
   "allow_squash_merge": true,
   "allow_rebase_merge": false,
   "squash_merge_commit_title": "PR_TITLE",
@@ -189,8 +205,12 @@ step "Allow GitHub-owned and verified-creator actions only" \
   api PUT "/actions/permissions" --input - <<'EOF'
 { "enabled": true, "allowed_actions": "selected" }
 EOF
-step "Allowed actions list" api PUT "/actions/permissions/selected-actions" --input - <<'EOF'
-{ "github_owned_allowed": true, "verified_allowed": true, "patterns_allowed": [] }
+PATTERNS_JSON="[]"
+if ((${#ALLOW_ACTIONS[@]})); then
+  PATTERNS_JSON="[$(printf '"%s",' "${ALLOW_ACTIONS[@]}")" ; PATTERNS_JSON="${PATTERNS_JSON%,}]"
+fi
+step "Allowed actions list" api PUT "/actions/permissions/selected-actions" --input - <<EOF
+{ "github_owned_allowed": true, "verified_allowed": true, "patterns_allowed": $PATTERNS_JSON }
 EOF
 if [[ $PLUS_ONE == true ]]; then
   TOKEN_DESC="Workflow token read-only, can approve PRs (for the 👍 workflow)"
@@ -251,6 +271,13 @@ fi
 
 echo
 echo "Rulesets"
+if ((FORK)); then
+  INTEGRITY_EXTRA=""
+else
+  INTEGRITY_EXTRA=',
+    { "type": "required_signatures" },
+    { "type": "required_linear_history" }'
+fi
 step "$RULESET_INTEGRITY" upsert_ruleset "$RULESET_INTEGRITY" <<EOF
 {
   "name": "$RULESET_INTEGRITY",
@@ -260,9 +287,7 @@ step "$RULESET_INTEGRITY" upsert_ruleset "$RULESET_INTEGRITY" <<EOF
   "conditions": { "ref_name": { "include": ["~DEFAULT_BRANCH"], "exclude": [] } },
   "rules": [
     { "type": "deletion" },
-    { "type": "non_fast_forward" },
-    { "type": "required_signatures" },
-    { "type": "required_linear_history" }
+    { "type": "non_fast_forward" }$INTEGRITY_EXTRA
   ]
 }
 EOF
@@ -277,7 +302,7 @@ REVIEW_RULES='
         "require_code_owner_review": '"$TEAMFLAG"',
         "require_last_push_approval": '"$TEAMFLAG"',
         "required_review_thread_resolution": true,
-        "allowed_merge_methods": ["squash"] } }'
+        "allowed_merge_methods": '"$MERGE_METHODS"' } }'
 
 if [[ -n $CHECK ]]; then
   REVIEW_RULES+=',
@@ -342,6 +367,11 @@ fi
 echo "Done. All baseline settings applied to $REPO."
 [[ -n $CHECK ]] && echo "Required status check: '$CHECK' (a CI job with this name must run on pull requests)."
 echo "Required approvals: $APPROVALS"
+if ((FORK)); then
+  echo "Fork mode: signed commits and linear history aren't required on the default branch,"
+  echo "  and pull requests can be merged as a merge commit (for upstream syncs) or squashed."
+fi
+((${#ALLOW_ACTIONS[@]})) && echo "Also allowed actions: ${ALLOW_ACTIONS[*]}"
 if [[ $PLUS_ONE == true ]]; then
   echo "GitHub Actions can approve pull requests, for the 👍 approve-on-plus-one workflow."
   echo "  Note: GitHub doesn't delete branches that the 👍 workflow's auto-merge merges"
